@@ -57,7 +57,39 @@ function parseVless(buf) {
   return { host, port, rest: buf.subarray(p) };
 }
 
-const server = http.createServer((req, res) => {
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const server = http.createServer(async (req, res) => {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { return decoy(res); }
+
+  // 只读抓取代理：用本机出口去取目标资源（图片 / 静态页），供浏览器改写后使用
+  if (url.pathname === '/fetch' && url.searchParams.get('k') === TOKEN) {
+    const target = url.searchParams.get('url');
+    if (!target || !/^https?:\/\//i.test(target)) { res.writeHead(400); return res.end('bad url'); }
+    try {
+      const r = await fetch(target, {
+        headers: {
+          'user-agent': UA,
+          'accept': req.headers['accept'] || 'image/avif,image/webp,image/*,*/*;q=0.8',
+          'accept-language': 'en-US,en;q=0.9',
+          'referer': 'https://x.com/'
+        },
+        redirect: 'follow'
+      });
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.writeHead(r.status, {
+        'content-type': r.headers.get('content-type') || 'application/octet-stream',
+        'cache-control': 'public, max-age=3600',
+        'content-length': buf.length
+      });
+      return res.end(buf);
+    } catch (e) {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      return res.end('upstream error: ' + (e && e.message ? e.message : 'unknown'));
+    }
+  }
+
   // 非隧道路径一律返回同一份 404，外部看不出差异
   decoy(res);
 });
