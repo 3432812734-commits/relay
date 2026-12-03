@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: wless-relay
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install --omit=dev --no-audit --no-fund
+    startCommand: node server.js
+    envVars:
+      - key: SECRET_PATH
+        value: /v2/sync/relayfallback
+      - key: TOKEN
+        value: 4d89389852c924d2887eab7942887dce
+      - key: UUID_HEX
+        value: 46585250edab4f079e2a53da81dcbb60
+      - key: MAX_CONN
+        value: "128"
