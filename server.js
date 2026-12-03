@@ -59,6 +59,27 @@ function parseVless(buf) {
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+// /fetch 的小缓存：同一资源 5 分钟内不重复出境，既提速也降低被目标风控的概率
+const CACHE_TTL = 5 * 60 * 1000;
+const CACHE_MAX = 150;
+const cache = new Map(); // url -> { status, type, buf, ts }
+
+function cacheGet(url) {
+  const hit = cache.get(url);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > CACHE_TTL) { cache.delete(url); return null; }
+  return hit;
+}
+
+function cacheSet(url, item) {
+  if (item.buf.length > 3 * 1024 * 1024) return;
+  cache.set(url, item);
+  if (cache.size > CACHE_MAX) {
+    const oldest = [...cache.entries()].sort((a, b) => a[1].ts - b[1].ts)[0];
+    if (oldest) cache.delete(oldest[0]);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch { return decoy(res); }
@@ -67,6 +88,18 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/fetch' && url.searchParams.get('k') === TOKEN) {
     const target = url.searchParams.get('url');
     if (!target || !/^https?:\/\//i.test(target)) { res.writeHead(400); return res.end('bad url'); }
+
+    const hit = cacheGet(target);
+    if (hit) {
+      res.writeHead(hit.status, {
+        'content-type': hit.type,
+        'cache-control': 'public, max-age=3600',
+        'content-length': hit.buf.length,
+        'x-cache': 'HIT'
+      });
+      return res.end(hit.buf);
+    }
+
     try {
       const r = await fetch(target, {
         headers: {
@@ -78,10 +111,13 @@ const server = http.createServer(async (req, res) => {
         redirect: 'follow'
       });
       const buf = Buffer.from(await r.arrayBuffer());
+      const type = r.headers.get('content-type') || 'application/octet-stream';
+      if (r.status === 200) cacheSet(target, { status: 200, type, buf, ts: Date.now() });
       res.writeHead(r.status, {
-        'content-type': r.headers.get('content-type') || 'application/octet-stream',
+        'content-type': type,
         'cache-control': 'public, max-age=3600',
-        'content-length': buf.length
+        'content-length': buf.length,
+        'x-cache': 'MISS'
       });
       return res.end(buf);
     } catch (e) {
