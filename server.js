@@ -57,7 +57,30 @@ function parseVless(buf) {
   return { host, port, rest: buf.subarray(p) };
 }
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// 防风控：UA 池随机化 + Referer 按目标动态匹配，避免固定指纹
+const UAS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+];
+function pickUA() { return UAS[Math.floor(Math.random() * UAS.length)]; }
+function pickReferer(target) {
+  let h = '';
+  try { h = new URL(target).hostname; } catch (e) {}
+  if (/pixiv/.test(h)) return 'https://www.pixiv.net/';
+  if (/(twitter|x\.com)/.test(h)) return 'https://x.com/';
+  if (/discord/.test(h)) return 'https://discord.com/';
+  if (/medium/.test(h)) return 'https://medium.com/';
+  if (/mercari/.test(h)) return 'https://www.mercari.com/';
+  if (/tumblr/.test(h)) return 'https://www.tumblr.com/';
+  return 'https://www.google.com/';
+}
+function isImageTarget(target, acceptHeader) {
+  if (/\.(jpe?g|png|gif|webp|avif|svg|ico)(\?|$)/i.test(target)) return true;
+  return String(acceptHeader || '').includes('image/');
+}
 
 // /fetch 的小缓存：同一资源 5 分钟内不重复出境，既提速也降低被目标风控的概率
 const CACHE_TTL = 5 * 60 * 1000;
@@ -102,12 +125,20 @@ const server = http.createServer(async (req, res) => {
 
     try {
       const r = await fetch(target, {
-        headers: {
-          'user-agent': UA,
-          'accept': req.headers['accept'] || 'image/avif,image/webp,image/*,*/*;q=0.8',
-          'accept-language': 'en-US,en;q=0.9',
-          'referer': 'https://x.com/'
-        },
+        headers: (() => {
+          const img = isImageTarget(target, req.headers['accept']);
+          const h = {
+            'user-agent': pickUA(),
+            'accept': req.headers['accept'] || (img ? 'image/avif,image/webp,image/*,*/*;q=0.8' : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
+            'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8,ja;q=0.7',
+            'referer': pickReferer(target),
+            'sec-fetch-dest': img ? 'image' : 'document',
+            'sec-fetch-mode': img ? 'no-cors' : 'navigate',
+            'sec-fetch-site': 'cross-site',
+            'upgrade-insecure-requests': '1'
+          };
+          return h;
+        })(),
         redirect: 'follow'
       });
       const buf = Buffer.from(await r.arrayBuffer());
