@@ -23,19 +23,57 @@ const ROBOTS = 'User-agent: *\nDisallow: /\n';
 
 let active = 0;
 
+// 反代伪装：非隧道请求直接反代一个真实站点，比静态页更像一台正常服务器。
+// 学自 edgetunnel 的做法：重写 Host/Referer/Origin，把响应体里的目标域名替换成本机域名，
+// 强制 no-store，任何失败都回退到静态 nginx 页（保证 200，不暴露 5xx）。
+const DECOY_URL = process.env.DECOY_URL || 'https://nginx.org/en/';
+const decoyCache = { body: null, type: 'text/html; charset=utf-8', ts: 0 };
+
+async function fetchDecoy(host) {
+  if (decoyCache.body && Date.now() - decoyCache.ts < 10 * 60 * 1000) return decoyCache;
+  const u = new URL(DECOY_URL);
+  const r = await fetch(u.toString(), {
+    headers: {
+      'Host': u.host,
+      'Referer': u.origin,
+      'Origin': u.origin,
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml'
+    },
+    signal: AbortSignal.timeout(4500)
+  });
+  let body = await r.text();
+  if (host) body = body.split(u.host).join(host);
+  decoyCache.body = body;
+  decoyCache.type = r.headers.get('content-type') || 'text/html; charset=utf-8';
+  decoyCache.ts = Date.now();
+  return decoyCache;
+}
+
 function decoy(res, req) {
   const p = (req && req.url) ? String(req.url).split('?')[0] : '/';
   if (p === '/robots.txt') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(ROBOTS), 'Cache-Control': 'no-store' });
     return res.end(ROBOTS);
   }
-  res.writeHead(200, {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Server': 'nginx',
-    'Cache-Control': 'no-store',
-    'Content-Length': Buffer.byteLength(DECOY)
+  const host = (req && req.headers && req.headers.host) ? req.headers.host : '';
+  fetchDecoy(host).then((d) => {
+    res.writeHead(200, {
+      'Content-Type': d.type,
+      'Server': 'nginx',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(d.body)
+    });
+    res.end(d.body);
+  }).catch(() => {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Server': 'nginx',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(DECOY)
+    });
+    res.end(DECOY);
   });
-  res.end(DECOY);
 }
 
 function parseVless(buf) {
