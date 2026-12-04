@@ -9,6 +9,10 @@ const net = require('net');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
+// 兜底：任何漏网的异常都不让进程直接退出（Render 的 exit 1 就是未捕获异常触发的）
+process.on('uncaughtException', (e) => { console.log('[fatal-caught]', e && e.stack ? e.stack.split('\n')[0] : e); });
+process.on('unhandledRejection', (e) => { console.log('[reject-caught]', e && e.message ? e.message : e); });
+
 const PORT = parseInt(process.env.PORT || '7860', 10);
 const SECRET_PATH = process.env.SECRET_PATH || '/v2/sync/relayfallback';
 const TOKEN = process.env.TOKEN || '4d89389852c924d2887eab7942887dce';
@@ -294,6 +298,9 @@ function muxFrame(type, sid, payload) {
   const h = Buffer.alloc(5);
   h[0] = type;
   h.writeUInt16BE(sid & 0xffff, 1);
+  // len 字段只有 2 字节：超过 65535 会让 writeUInt16BE 抛 RangeError，
+  // 在 socket data 回调里抛就是未捕获异常 → 进程 exit 1（Render 报的就是这个）。
+  if (p.length > 65535) throw new RangeError('mux frame too large: ' + p.length);
   h.writeUInt16BE(p.length, 3);
   return Buffer.concat([h, p]);
 }
@@ -338,6 +345,15 @@ muxWss.on('connection', (ws) => {
     grain.bytes = 0;
     if (!wsAlive()) return;
     try { ws.send(data); } catch (e) { /* ignore */ }
+  };
+
+  // 单帧上限 60KB：大块先切碎再排队，绝不让 muxFrame 收到超长 payload
+  const MAX_FRAME = 60000;
+  const queueData = (sid, chunk) => {
+    if (chunk.length <= MAX_FRAME) { queue(muxFrame(MUX_T.DATA, sid, chunk)); return; }
+    for (let off = 0; off < chunk.length; off += MAX_FRAME) {
+      queue(muxFrame(MUX_T.DATA, sid, chunk.subarray(off, Math.min(off + MAX_FRAME, chunk.length))));
+    }
   };
 
   const scheduleFlush = () => {
@@ -398,7 +414,7 @@ muxWss.on('connection', (ws) => {
         setTimeout(resume, 20);
       }
       if (st.paused) return;   // 暂停期间数据留在内核缓冲，不丢
-      send(muxFrame(MUX_T.DATA, sid, chunk));
+      queueData(sid, chunk);
     });
     sock.on('end', () => { send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
     sock.on('close', () => { send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
