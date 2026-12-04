@@ -15,14 +15,24 @@ const TOKEN = process.env.TOKEN || '4d89389852c924d2887eab7942887dce';
 const UUID_HEX = (process.env.UUID_HEX || '46585250edab4f079e2a53da81dcbb60').toLowerCase();
 const MAX_CONN = parseInt(process.env.MAX_CONN || '128', 10);
 
-const DECOY = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Not Found</title><style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#fafafa;color:#333;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}main{text-align:center}h1{font-size:3rem;margin:0;color:#bbb}p{color:#888}</style></head><body><main><h1>404</h1><p>The requested URL was not found on this server.</p></main></body></html>`;
+// 伪装首页：一个「什么都没部署」的普通静态站。
+// 之前是 404，扫描器一眼就能看出这是自建服务；改成 200 + 常见 nginx 默认页形态，
+// 并且 /robots.txt 返回 Disallow，和真实静态站的行为一致。
+const DECOY = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Welcome to nginx!</title><style>body{width:35em;margin:0 auto;font-family:Tahoma,Verdana,Arial,sans-serif}pre{color:#666}</style></head><body><h1>Welcome to nginx!</h1><p>If you see this page, the nginx web server is successfully installed and working. Further configuration is required.</p><p><em>Thank you for using nginx.</em></p></body></html>`;
+const ROBOTS = 'User-agent: *\nDisallow: /\n';
 
 let active = 0;
 
-function decoy(res) {
-  res.writeHead(404, {
+function decoy(res, req) {
+  const p = (req && req.url) ? String(req.url).split('?')[0] : '/';
+  if (p === '/robots.txt') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(ROBOTS), 'Cache-Control': 'no-store' });
+    return res.end(ROBOTS);
+  }
+  res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'public, max-age=3600',
+    'Server': 'nginx',
+    'Cache-Control': 'no-store',
     'Content-Length': Buffer.byteLength(DECOY)
   });
   res.end(DECOY);
@@ -105,7 +115,7 @@ function cacheSet(url, item) {
 
 const server = http.createServer(async (req, res) => {
   let url;
-  try { url = new URL(req.url, 'http://localhost'); } catch { return decoy(res); }
+  try { url = new URL(req.url, 'http://localhost'); } catch { return decoy(res, req); }
 
   // 只读抓取代理：用本机出口去取目标资源（图片 / 静态页），供浏览器改写后使用
   if (url.pathname === '/fetch' && url.searchParams.get('k') === TOKEN) {
@@ -158,14 +168,30 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 非隧道路径一律返回同一份 404，外部看不出差异
-  decoy(res);
+  decoy(res, req);
 });
 
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 8 * 1024 * 1024 });
 
+// ===== mux：一条 WS 承载多条逻辑流 =====
+// VLESS-over-WS 的本质限制是「一 WS 一流」，连接数等于请求数，这是最难掩盖的形态特征
+// （edgetunnel 同样没有解决）。这里自定义一层极简帧协议，把连接数与请求数解耦。
+const MUX_PATH = process.env.MUX_PATH || '/v2/sync/mux';
+const muxWss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 8 * 1024 * 1024 });
+const MUX_T = { OPEN: 1, OK: 2, ERR: 3, DATA: 4, FIN: 5, PING: 6, PONG: 7 };
+const MUX_CHUNK = 16 * 1024;      // 下行合包阈值：攒够 16KB 或 8ms 就发一帧
+const MUX_FLUSH_MS = 8;
+const MUX_HIGH_WATER = 2 * 1024 * 1024;
+
 server.on('upgrade', (req, socket, head) => {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch { socket.destroy(); return; }
+  // 多路复用入口：一条 WS 承载多条逻辑流，连接数与请求数解耦
+  if (process.env.MUX_DEBUG && url.pathname === MUX_PATH) console.log('[mux] upgrade k匹配=', url.searchParams.get('k') === TOKEN, 'active=', active);
+  if (url.pathname === MUX_PATH && url.searchParams.get('k') === TOKEN && active < MAX_CONN) {
+    muxWss.handleUpgrade(req, socket, head, (ws) => muxWss.emit('connection', ws, req));
+    return;
+  }
   if (url.pathname !== SECRET_PATH || url.searchParams.get('k') !== TOKEN || active >= MAX_CONN) {
     socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     socket.destroy();
@@ -219,4 +245,130 @@ wss.on('connection', (ws) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`relay listening on ${PORT} | path=${SECRET_PATH} | max=${MAX_CONN}`);
+});
+
+// ===== mux 服务端 =====
+// 帧格式（双向一致）：[type:1][sid:2][len:2][payload:len]
+//   OPEN(sid, addr) / OK(sid) / ERR(sid) / DATA(sid, bytes) / FIN(sid) / PING / PONG
+// addr 编码：1 + 4 字节 IPv4 + port:2  或  3 + 域名长度:1 + 域名 + port:2
+function muxFrame(type, sid, payload) {
+  const p = payload || Buffer.alloc(0);
+  const h = Buffer.alloc(5);
+  h[0] = type;
+  h.writeUInt16BE(sid & 0xffff, 1);
+  h.writeUInt16BE(p.length, 3);
+  return Buffer.concat([h, p]);
+}
+
+function muxParseAddr(buf) {
+  const at = buf[0];
+  if (at === 1) {
+    if (buf.length < 7) return null;
+    return { host: buf.subarray(1, 5).join('.'), port: buf.readUInt16BE(5) };
+  }
+  if (at === 3) {
+    const len = buf[1];
+    if (buf.length < 2 + len + 2) return null;
+    return { host: buf.subarray(2, 2 + len).toString(), port: buf.readUInt16BE(2 + len) };
+  }
+  return null;
+}
+
+muxWss.on('connection', (ws) => {
+  if (process.env.MUX_DEBUG) console.log('[mux] connection');
+  active++;
+  const streams = new Map();     // sid -> { sock, buf: Buffer[], timer, paused }
+  let closed = false;
+
+  const send = (buf) => {
+    if (closed || ws.readyState !== 1) return;
+    try { ws.send(buf); } catch (e) { /* ignore */ }
+  };
+
+  const dropStream = (sid) => {
+    const st = streams.get(sid);
+    if (!st) return;
+    streams.delete(sid);
+    if (st.timer) clearTimeout(st.timer);
+    try { st.sock.destroy(); } catch (e) {}
+  };
+
+  const flush = (sid) => {
+    const st = streams.get(sid);
+    if (!st || !st.buf.length) return;
+    const data = Buffer.concat(st.buf);
+    st.buf.length = 0;
+    if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+    send(muxFrame(MUX_T.DATA, sid, data));
+  };
+
+  const onOpen = (sid, payload) => {
+    const addr = muxParseAddr(payload);
+    if (!addr) { send(muxFrame(MUX_T.ERR, sid)); return; }
+    const sock = net.connect({ host: addr.host, port: addr.port });
+    sock.setNoDelay(true);
+    const st = { sock, buf: [], timer: null, paused: false };
+    streams.set(sid, st);
+
+    sock.once('connect', () => send(muxFrame(MUX_T.OK, sid)));
+    sock.on('data', (chunk) => {
+      const cur = streams.get(sid);
+      if (!cur) return;
+      cur.buf.push(chunk);
+      const size = cur.buf.reduce((n, b) => n + b.length, 0);
+      if (size >= MUX_CHUNK) return flush(sid);
+      if (!cur.timer) cur.timer = setTimeout(() => flush(sid), MUX_FLUSH_MS);
+      // 背压：WS 发送缓冲过高就暂停目标 socket，交给 drain 恢复
+      if (!cur.paused && ws.bufferedAmount > MUX_HIGH_WATER) {
+        cur.paused = true;
+        try { sock.pause(); } catch (e) {}
+        const resume = () => {
+          if (!streams.has(sid)) return;
+          if (ws.bufferedAmount > MUX_HIGH_WATER / 2) return setTimeout(resume, 20);
+          cur.paused = false;
+          try { sock.resume(); } catch (e) {}
+        };
+        setTimeout(resume, 20);
+      }
+    });
+    sock.on('end', () => { flush(sid); send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
+    sock.on('close', () => { flush(sid); send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
+    sock.on('error', () => { send(muxFrame(MUX_T.ERR, sid)); dropStream(sid); });
+  };
+
+  ws.on('message', (data, isBinary) => {
+    if (closed || !isBinary) return;
+    const b = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    let off = 0;
+    while (off + 5 <= b.length) {
+      const type = b[off];
+      const sid = b.readUInt16BE(off + 1);
+      const len = b.readUInt16BE(off + 3);
+      if (off + 5 + len > b.length) break;
+      const payload = b.subarray(off + 5, off + 5 + len);
+      off += 5 + len;
+      if (process.env.MUX_DEBUG) console.log('[mux] frame', type, sid, len);
+
+      if (type === MUX_T.OPEN) onOpen(sid, payload);
+      else if (type === MUX_T.DATA) {
+        const st = streams.get(sid);
+        if (st) { try { st.sock.write(payload); } catch (e) { dropStream(sid); } }
+      } else if (type === MUX_T.FIN) {
+        const st = streams.get(sid);
+        if (st) { try { st.sock.end(); } catch (e) {} }
+      } else if (type === MUX_T.PING) {
+        send(muxFrame(MUX_T.PONG, 0));
+      }
+    }
+  });
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    active--;
+    for (const sid of [...streams.keys()]) dropStream(sid);
+    try { ws.close(); } catch (e) {}
+  };
+  ws.on('close', cleanup);
+  ws.on('error', cleanup);
 });
