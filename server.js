@@ -275,31 +275,65 @@ function muxParseAddr(buf) {
 }
 
 muxWss.on('connection', (ws) => {
-  if (process.env.MUX_DEBUG) console.log('[mux] connection');
   active++;
-  const streams = new Map();     // sid -> { sock, buf: Buffer[], timer, paused }
+  const streams = new Map();     // sid -> { sock, paused }
   let closed = false;
 
-  const send = (buf) => {
-    if (closed || ws.readyState !== 1) return;
-    try { ws.send(buf); } catch (e) { /* ignore */ }
+  // ===== 下行合包（Grain）=====
+  // 借鉴 edgetunnel 的调度：攒到包上限就发；否则 1ms 定时器，最多重排 4 轮，
+  // 期间若仍未达到低水位就继续等——避免为每个小 chunk 单独发一帧，
+  // 也避免「每流一个定时器」把单核打满。
+  const PACKET_CAP = 32 * 1024;
+  const TAIL_BYTES = 512;
+  const LOW_WATER = Math.max(4096, TAIL_BYTES * 12);
+  const MAX_WAIT_ROUNDS = 4;
+  const grain = { chunks: [], bytes: 0 };
+  let flushTimer = null;
+  let waitRounds = 0;
+
+  const wsAlive = () => !closed && ws.readyState === 1;
+
+  const flush = () => {
+    if (!grain.bytes) return;
+    const data = grain.chunks.length === 1 ? grain.chunks[0] : Buffer.concat(grain.chunks, grain.bytes);
+    grain.chunks = [];
+    grain.bytes = 0;
+    if (!wsAlive()) return;
+    try { ws.send(data); } catch (e) { /* ignore */ }
   };
+
+  const scheduleFlush = () => {
+    if (!wsAlive()) { grain.chunks = []; grain.bytes = 0; return; }
+    if (flushTimer) return;
+    if (grain.bytes >= PACKET_CAP || PACKET_CAP - grain.bytes < TAIL_BYTES) { flush(); return; }
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (!wsAlive()) { grain.chunks = []; grain.bytes = 0; return; }
+      if (!grain.bytes) return;
+      if (grain.bytes >= PACKET_CAP || PACKET_CAP - grain.bytes < TAIL_BYTES) { flush(); return; }
+      if (waitRounds < MAX_WAIT_ROUNDS && grain.bytes < LOW_WATER) {
+        waitRounds++;
+        scheduleFlush();
+        return;
+      }
+      waitRounds = 0;
+      flush();
+    }, 1);
+  };
+
+  const queue = (buf) => {
+    grain.chunks.push(buf);
+    grain.bytes += buf.length;
+    scheduleFlush();
+  };
+
+  const send = (buf) => queue(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
 
   const dropStream = (sid) => {
     const st = streams.get(sid);
     if (!st) return;
     streams.delete(sid);
-    if (st.timer) clearTimeout(st.timer);
     try { st.sock.destroy(); } catch (e) {}
-  };
-
-  const flush = (sid) => {
-    const st = streams.get(sid);
-    if (!st || !st.buf.length) return;
-    const data = Buffer.concat(st.buf);
-    st.buf.length = 0;
-    if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-    send(muxFrame(MUX_T.DATA, sid, data));
   };
 
   const onOpen = (sid, payload) => {
@@ -307,32 +341,29 @@ muxWss.on('connection', (ws) => {
     if (!addr) { send(muxFrame(MUX_T.ERR, sid)); return; }
     const sock = net.connect({ host: addr.host, port: addr.port });
     sock.setNoDelay(true);
-    const st = { sock, buf: [], timer: null, paused: false };
+    const st = { sock, paused: false };
     streams.set(sid, st);
 
     sock.once('connect', () => send(muxFrame(MUX_T.OK, sid)));
     sock.on('data', (chunk) => {
-      const cur = streams.get(sid);
-      if (!cur) return;
-      cur.buf.push(chunk);
-      const size = cur.buf.reduce((n, b) => n + b.length, 0);
-      if (size >= MUX_CHUNK) return flush(sid);
-      if (!cur.timer) cur.timer = setTimeout(() => flush(sid), MUX_FLUSH_MS);
-      // 背压：WS 发送缓冲过高就暂停目标 socket，交给 drain 恢复
-      if (!cur.paused && ws.bufferedAmount > MUX_HIGH_WATER) {
-        cur.paused = true;
+      if (!streams.has(sid)) return;
+      // 背压：这里的判断是「全局」的，单个流不会因为别人塞满而误暂停
+      if (!st.paused && ws.bufferedAmount > 2 * 1024 * 1024) {
+        st.paused = true;
         try { sock.pause(); } catch (e) {}
         const resume = () => {
-          if (!streams.has(sid)) return;
-          if (ws.bufferedAmount > MUX_HIGH_WATER / 2) return setTimeout(resume, 20);
-          cur.paused = false;
+          if (!streams.has(sid) || closed) return;
+          if (ws.bufferedAmount > 1024 * 1024) return setTimeout(resume, 20);
+          st.paused = false;
           try { sock.resume(); } catch (e) {}
         };
         setTimeout(resume, 20);
       }
+      if (st.paused) return;   // 暂停期间数据留在内核缓冲，不丢
+      send(muxFrame(MUX_T.DATA, sid, chunk));
     });
-    sock.on('end', () => { flush(sid); send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
-    sock.on('close', () => { flush(sid); send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
+    sock.on('end', () => { send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
+    sock.on('close', () => { send(muxFrame(MUX_T.FIN, sid)); dropStream(sid); });
     sock.on('error', () => { send(muxFrame(MUX_T.ERR, sid)); dropStream(sid); });
   };
 
@@ -347,7 +378,6 @@ muxWss.on('connection', (ws) => {
       if (off + 5 + len > b.length) break;
       const payload = b.subarray(off + 5, off + 5 + len);
       off += 5 + len;
-      if (process.env.MUX_DEBUG) console.log('[mux] frame', type, sid, len);
 
       if (type === MUX_T.OPEN) onOpen(sid, payload);
       else if (type === MUX_T.DATA) {
@@ -366,7 +396,9 @@ muxWss.on('connection', (ws) => {
     if (closed) return;
     closed = true;
     active--;
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
     for (const sid of [...streams.keys()]) dropStream(sid);
+    grain.chunks = []; grain.bytes = 0;
     try { ws.close(); } catch (e) {}
   };
   ws.on('close', cleanup);
